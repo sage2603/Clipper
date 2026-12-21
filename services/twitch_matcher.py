@@ -143,10 +143,10 @@ def search_matching_twitch_vods(
 
 def fetch_twitch_vod_chat(twitch_url: str, max_messages: int = 12000) -> list[ChatMessage]:
     """Download Twitch VOD chat messages with timestamps using chat-downloader."""
-    from chat_downloader import ChatDownloader
-
     messages: list[ChatMessage] = []
     try:
+        from chat_downloader import ChatDownloader
+
         chat = ChatDownloader().get_chat(
             twitch_url,
             message_groups=["messages"],

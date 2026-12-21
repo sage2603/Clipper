@@ -82,11 +82,11 @@ def fetch_url_metadata_and_comments(url: str, max_comments: int = 250) -> tuple[
 
 
 def fetch_youtube_live_chat(url: str, max_messages: int = 12000) -> list[ChatMessage]:
-    """Fetch YouTube live chat replay messages with timestamps via chat-downloader."""
-    from chat_downloader import ChatDownloader
-
+    """Fetch YouTube live chat replay messages with timestamps via chat-downloader, with yt-dlp live_chat fallback."""
     messages: list[ChatMessage] = []
     try:
+        from chat_downloader import ChatDownloader
+
         chat = ChatDownloader().get_chat(
             url,
             message_groups=["messages"],
@@ -113,7 +113,60 @@ def fetch_youtube_live_chat(url: str, max_messages: int = 12000) -> list[ChatMes
                 )
             )
     except Exception:
+        pass
+
+    if messages:
         return messages
+
+    # Fallback: yt-dlp live_chat JSON lines (works on Python 3.14 even if chat-downloader fails)
+    try:
+        import uuid
+        import yt_dlp
+
+        chat_stem = TEMP_DIR / f"livechat_{uuid.uuid4().hex[:8]}"
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "writesubtitles": True,
+            "subtitleslangs": ["live_chat"],
+            "outtmpl": str(chat_stem),
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+
+        chat_files = list(TEMP_DIR.glob(f"{chat_stem.name}*.live_chat.json"))
+        if chat_files:
+            for line in chat_files[0].read_text(encoding="utf-8", errors="replace").splitlines():
+                if len(messages) >= max_messages:
+                    break
+                try:
+                    obj = json.loads(line)
+                    action = (obj.get("replayChatItemAction") or {}).get("actions", [{}])[0]
+                    renderer = (
+                        ((action.get("addChatItemAction") or {}).get("item") or {}).get("liveChatTextMessageRenderer")
+                    )
+                    if not renderer:
+                        continue
+                    offset_ms = (obj.get("replayChatItemAction") or {}).get("videoOffsetTimeMsec")
+                    if offset_ms is None:
+                        continue
+                    ts_f = float(offset_ms) / 1000.0
+                    if ts_f < 0:
+                        continue
+                    runs = (renderer.get("message") or {}).get("runs") or []
+                    text = "".join(r.get("text", "") for r in runs if isinstance(r, dict)).strip()
+                    author = ((renderer.get("authorName") or {}).get("simpleText")) or "viewer"
+                    if text:
+                        messages.append(
+                            ChatMessage(timestamp=ts_f, author=author, text=text, source="youtube_chat")
+                        )
+                except Exception:
+                    continue
+            for f in chat_files:
+                f.unlink(missing_ok=True)
+    except Exception:
+        pass
     return messages
 
 

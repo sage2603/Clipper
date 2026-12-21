@@ -10,18 +10,22 @@ An open-source, comment-surge and AI-assisted video clip cutter with a built-in 
 - **On-the-Spot Studio Editor**: Real-time 60fps Canvas2D editor to switch frames (`9:16` Shorts, `1:1`, `4:5`, `16:9`), apply **Blur**, **Black**, or custom color backgrounds, zoom/pan/round corners, add timed multi-layer **Text Overlays**, and export MP4s via FFmpeg.
 
 ## Prerequisites
-- **Python 3.10+** (tested on Python 3.12)
-- Internet access when analyzing YouTube or Twitch links (FFmpeg is bundled automatically via `imageio-ffmpeg` — no separate FFmpeg install needed)
+- **Python 3.10+** (Python 3.12 or 3.13 recommended; Python 3.14 is also supported via automatic `yt-dlp` live-chat fallback). When installing Python on Windows, check **"Add Python to PATH"** (or keep the Windows `py` launcher enabled).
+- Internet access on first run to install packages and when analyzing YouTube or Twitch links (FFmpeg is bundled automatically via `imageio-ffmpeg` — no separate FFmpeg install needed).
 
-## Installation & Quick Start
+## One-Click Start (Windows ZIP Download)
+1. Download and extract the ZIP from GitHub (**Code → Download ZIP**).
+2. Double-click **`start.bat`**:
+   - Automatically finds Python and creates a local `.venv` folder inside the project.
+   - Checks whether required packages from `requirements.txt` are already installed inside `.venv`, installs any missing packages (skipping what is already installed on subsequent launches), and opens **ClipCutter Pro Studio** in your browser.
+
+## Manual Installation (Windows / macOS / Linux)
 ```bash
 git clone https://github.com/sage2603/Clipper.git
 cd Clipper
 pip install -r requirements.txt
 python main.py
 ```
-
-On Windows, you can also double-click `start.bat` after installing dependencies.
 
 `python main.py` automatically selects a free local port (starting at `8765`, avoiding `8000` conflicts) and opens **ClipCutter Pro Studio** in your browser once ready.
 
