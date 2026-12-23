@@ -24,11 +24,14 @@
         <button type="button" class="step-pill" data-view="preview" id="navPreviewBtn" disabled>2. Preview &amp; Approve</button>
         <span class="step-arrow">›</span>
         <button type="button" class="step-pill" data-view="editor" id="navEditorBtn">3. On-the-Spot Editor</button>
+        <span class="step-arrow">›</span>
+        <button type="button" class="step-pill" data-view="publish" id="navPublishBtn" disabled>4. Publish</button>
       </nav>
 
       <div class="topbar-actions">
-        <button class="btn btn-ghost" id="btnProjectsModal">📁 Projects</button>
-        <button class="btn btn-ghost" id="btnSettingsModal">⚙️ AI Key</button>
+        <button type="button" class="btn btn-ghost" id="btnChannelsModal">🔗 Channels</button>
+        <button type="button" class="btn btn-ghost" id="btnProjectsModal">📁 Projects</button>
+        <button type="button" class="btn btn-ghost" id="btnSettingsModal">⚙️ AI Key</button>
       </div>
     </header>
 
@@ -135,6 +138,10 @@
           <div class="progress-track">
             <div class="progress-fill" id="progressBarFill" style="width: 0%"></div>
           </div>
+        </div>
+
+        <div class="muted-hint" style="margin-top:16px;margin-left:0;text-align:center">
+          Only analyze, clip, or upload videos you own or have permission to transform under copyright law and YouTube/Twitch/Instagram Terms of Service.
         </div>
       </section>
     </main>
@@ -245,35 +252,98 @@
     <!-- VIEW 3: ON-THE-SPOT CLIP EDITOR -->
     <main class="view-section" id="view-editor">
       <div class="editor-workspace">
-        <!-- Left Rail: Cut Clips & Exports -->
+        <!-- Left Rail: Cut Clips, Exports & Pro Media/SFX Bin -->
         <aside class="editor-clips-rail">
-          <div class="rail-section">
-            <div class="rail-title">Cut Clips</div>
-            <div id="editorClipsList" class="rail-list"></div>
+          <div class="rail-tabs">
+            <button type="button" class="rail-tab active" data-rail-tab="clips">Clips &amp; Exports</button>
+            <button type="button" class="rail-tab" data-rail-tab="media">Media &amp; SFX</button>
           </div>
-          <div class="rail-section">
-            <div class="rail-title">Exported MP4s</div>
-            <div id="editorExportsList" class="rail-list"></div>
+
+          <div class="rail-pane active" id="rail-pane-clips">
+            <div class="rail-section">
+              <div class="rail-title">Cut Clips</div>
+              <div id="editorClipsList" class="rail-list"></div>
+            </div>
+            <div class="rail-section">
+              <div class="rail-title">Exported MP4s</div>
+              <div id="editorExportsList" class="rail-list"></div>
+            </div>
+          </div>
+
+          <div class="rail-pane" id="rail-pane-media">
+            <div class="rail-section">
+              <div class="rail-title">Add Your Files</div>
+              <input type="file" id="inpAssetUpload" accept="audio/*,video/*,image/*" hidden />
+              <button type="button" class="btn btn-accent btn-sm full-width" id="btnUploadAsset">
+                + Import Audio / Video / Photo
+              </button>
+              <div class="muted-hint" style="margin-top:4px;margin-left:0">
+                Upload sound effects, noises, photos, or extra B-roll clips.
+              </div>
+            </div>
+
+            <div class="rail-section">
+              <div class="rail-title">Your Footage &amp; Audio</div>
+              <div id="userAssetsList" class="rail-list"></div>
+            </div>
+
+            <div class="rail-section">
+              <div class="rail-title">Starter SFX &amp; Noises</div>
+              <div id="builtinSfxList" class="rail-list"></div>
+            </div>
           </div>
         </aside>
 
-        <!-- Center: Real-time 60fps Canvas Preview & Transport -->
+        <!-- Center: Real-time 60fps Canvas Preview, Transport & Optional Pro Timeline -->
         <section class="editor-canvas-stage">
           <div class="canvas-toolbar">
             <span id="editorClipLabel">Clip Editor</span>
-            <span class="muted-hint">Drag text directly on the canvas to position</span>
+            <div class="editor-mode-switch">
+              <button type="button" class="mode-pill active" data-editor-mode="quick">⚡ Quick Edit</button>
+              <button type="button" class="mode-pill" data-editor-mode="pro">🎬 Pro Timeline</button>
+            </div>
+            <span class="muted-hint">Drag text directly on canvas</span>
           </div>
           <div class="canvas-wrapper">
             <canvas id="editorPreviewCanvas"></canvas>
             <video id="editorHiddenVideo" crossorigin="anonymous" playsinline style="display:none"></video>
+            <video id="editorOverlayVideo" crossorigin="anonymous" playsinline muted style="display:none"></video>
           </div>
           <div class="transport-bar">
-            <button class="btn btn-primary btn-sm" id="btnEditorPlayPause">▶ Play</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btnEditorPlayPause">▶ Play</button>
             <span class="time-readout" id="editorTimeReadout">0:00.0 / 0:00.0</span>
             <input type="range" id="editorScrubSlider" min="0" max="60" step="0.05" value="0" />
             <label class="mute-toggle">
               <input type="checkbox" id="chkEditorMute" /> Mute
             </label>
+          </div>
+
+          <!-- Pro Multi-Track NLE Dock (hidden in Quick Edit mode) -->
+          <div class="pro-timeline-dock hidden" id="proTimelineDock">
+            <div class="pro-tl-toolbar">
+              <div class="pro-tl-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="btnProSplit" title="Split main clip at playhead">✂️ Split at Playhead</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btnProDeleteSelected" title="Remove selected middle clip segment or overlay">🗑️ Cut Selected</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnProResetSegments" title="Restore original unsplit clip">↺ Restore Cuts</button>
+                <button type="button" class="btn btn-accent btn-sm" id="btnProOpenMediaBin">+ Add SFX / Video / Photo</button>
+              </div>
+              <div class="pro-tl-sliders">
+                <label>Main Vol: <span id="valMainVol">100</span>%</label>
+                <input type="range" id="rngMainVol" min="0" max="200" value="100" style="width:76px" />
+                <label>Zoom:</label>
+                <input type="range" id="rngTlZoom" min="1" max="4" step="0.25" value="1" style="width:72px" />
+              </div>
+            </div>
+
+            <!-- Selected Pro Layer / Segment Inspector Strip -->
+            <div class="pro-sel-bar hidden" id="proSelectedInspector">
+              <span id="proSelTitle">Selected Item</span>
+              <div class="pro-sel-controls" id="proSelControls"></div>
+            </div>
+
+            <div class="pro-tl-scroll" id="proTimelineScroll">
+              <canvas id="proTimelineCanvas" height="172"></canvas>
+            </div>
           </div>
         </section>
 
@@ -434,12 +504,115 @@
           </div>
 
           <div class="export-sticky">
-            <button class="btn btn-primary btn-lg full-width" id="btnRenderExport">
-              🚀 Export Final MP4
+            <button type="button" class="btn btn-primary btn-lg full-width" id="btnRenderExport">
+              🚀 Export Final MP4 &amp; Go to Step 4
             </button>
             <div class="export-status hidden" id="exportStatusText">Rendering with FFmpeg...</div>
           </div>
         </aside>
+      </div>
+    </main>
+
+    <!-- VIEW 4: STEP 4 — PUBLISH TO YOUTUBE / INSTAGRAM -->
+    <main class="view-section" id="view-publish">
+      <div class="publish-layout">
+        <!-- Left: Final Exported Video Preview & Download -->
+        <section class="publish-preview-pane">
+          <div class="row-between">
+            <div>
+              <h2>4. Review &amp; Publish Your Edited Clip</h2>
+              <div class="muted-hint" style="margin-left:0">Preview the final rendered MP4, download it, or upload directly to your channel.</div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnBackToEditor">← Back to Editor</button>
+          </div>
+
+          <div class="field">
+            <label for="selPublishExport">Select Exported MP4</label>
+            <select id="selPublishExport"></select>
+          </div>
+
+          <div class="publish-video-box">
+            <video id="publishPreviewVideo" controls playsinline></video>
+          </div>
+
+          <div class="row-between">
+            <span id="publishExportMeta" class="muted-hint" style="margin-left:0">Ready to publish</span>
+            <a class="btn btn-primary" id="btnDownloadFinalExport" href="#" download>⬇ Download MP4</a>
+          </div>
+        </section>
+
+        <!-- Right: Channel Connection + Editable Description + 1-Click Upload -->
+        <section class="publish-form-pane">
+          <div class="pub-channels-bar">
+            <div>
+              <strong>Connected Channels</strong>
+              <div class="pub-conn-banner" id="pubConnBanner" style="margin:6px 0 0">Checking channel connection...</div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnOpenChannelsFromPub">🔗 Connect / Manage</button>
+          </div>
+
+          <div class="publish-platform-tabs">
+            <button type="button" class="tab-btn active" data-pub-platform="youtube">📺 Upload to YouTube Shorts</button>
+            <button type="button" class="tab-btn" data-pub-platform="instagram">📸 Upload to Instagram Reels</button>
+          </div>
+
+          <div class="field">
+            <div class="row-between">
+              <label for="inpPubTitle">Video Title</label>
+              <button type="button" class="chip-btn" id="btnSuggestCaption">✨ Auto-Suggest Title &amp; Description</button>
+            </div>
+            <input type="text" id="inpPubTitle" placeholder="Catchy Shorts / Reels title..." />
+          </div>
+
+          <div class="field">
+            <label for="txtPubDescription">Suggested Description &amp; Hashtags (fully editable)</label>
+            <textarea id="txtPubDescription" rows="6" placeholder="Editable description &amp; hashtags..."></textarea>
+          </div>
+
+          <div class="two-col">
+            <div class="field">
+              <label for="inpPubTags">Tags (comma separated)</label>
+              <input type="text" id="inpPubTags" placeholder="shorts, funny, gaming" />
+            </div>
+            <div class="field" id="pubPrivacyField">
+              <label for="selPubPrivacy">YouTube Visibility</label>
+              <select id="selPubPrivacy">
+                <option value="private">Private (review first)</option>
+                <option value="unlisted">Unlisted</option>
+                <option value="public">Public</option>
+              </select>
+            </div>
+            <div class="field hidden" id="pubIgUrlField">
+              <label for="inpPubIgVideoUrl">Public Video URL Override (optional)</label>
+              <input type="url" id="inpPubIgVideoUrl" placeholder="Uses tunnel URL automatically if set" />
+            </div>
+          </div>
+
+          <div class="two-col" id="pubComplianceRow">
+            <label class="checkbox-row compact">
+              <input type="checkbox" id="chkPubMadeForKids" />
+              <span>Made for Kids (COPPA declaration)</span>
+            </label>
+            <label class="checkbox-row compact">
+              <input type="checkbox" id="chkPubSyntheticMedia" />
+              <span>Contains altered / synthetic media</span>
+            </label>
+          </div>
+
+          <div class="muted-hint" style="margin-left:0">
+            By uploading, you confirm you hold rights to this video and agree to the
+            <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener" style="color:#c4b5fd">YouTube Terms of Service</a>,
+            <a href="https://policies.google.com/privacy" target="_blank" rel="noopener" style="color:#c4b5fd">Google Privacy Policy</a>,
+            and <a href="https://help.instagram.com/581066165581870" target="_blank" rel="noopener" style="color:#c4b5fd">Instagram Terms</a>.
+            Revoke Google access anytime in <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener" style="color:#c4b5fd">Google Permissions</a>.
+          </div>
+
+          <div class="pub-result-box hidden" id="pubResultBox"></div>
+
+          <button type="button" class="btn btn-primary btn-lg full-width" id="btnUploadSocialNow">
+            🚀 Upload to YouTube Channel
+          </button>
+        </section>
       </div>
     </main>
   </div>
@@ -472,6 +645,68 @@
       </div>
       <div class="form-footer">
         <button class="btn btn-primary" id="btnSaveSettings">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Connect Social Channels Modal (YouTube & Instagram) -->
+  <div class="modal-backdrop hidden" id="channelsModal">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>🔗 Connect YouTube &amp; Instagram Channels</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="channelsModal">✕</button>
+      </div>
+
+      <div class="channel-connect-grid">
+        <div class="channel-box">
+          <div class="row-between">
+            <strong>📺 YouTube Channel</strong>
+            <span class="status-pill" id="ytConnStatus">Not connected</span>
+          </div>
+          <p class="muted-hint" style="margin:6px 0 10px;margin-left:0">
+            Paste your Google Cloud OAuth Client ID &amp; Secret (enable YouTube Data API v3 and add
+            <code id="ytRedirectHint">http://127.0.0.1:8765/api/social/youtube/callback</code> as an authorized redirect URI).
+          </p>
+          <div class="field">
+            <label for="inpYtClientId">Google OAuth Client ID</label>
+            <input type="text" id="inpYtClientId" placeholder="xxxx.apps.googleusercontent.com" />
+          </div>
+          <div class="field" style="margin-top:8px">
+            <label for="inpYtClientSecret">Google OAuth Client Secret</label>
+            <input type="password" id="inpYtClientSecret" placeholder="Client Secret" />
+          </div>
+          <div class="channel-btn-row">
+            <button type="button" class="btn btn-primary btn-sm" id="btnConnectYouTube">Authorize YouTube Channel</button>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btnDisconnectYouTube">Disconnect</button>
+          </div>
+        </div>
+
+        <div class="channel-box">
+          <div class="row-between">
+            <strong>📸 Instagram Business / Creator</strong>
+            <span class="status-pill" id="igConnStatus">Not connected</span>
+          </div>
+          <p class="muted-hint" style="margin:6px 0 10px;margin-left:0">
+            Enter your Instagram Graph User ID &amp; Access Token (`instagram_content_publish`).
+            Meta requires a public HTTPS tunnel URL (e.g. ngrok/Cloudflare) to pull the video file.
+          </p>
+          <div class="field">
+            <label for="inpIgUserId">Instagram User ID</label>
+            <input type="text" id="inpIgUserId" placeholder="1784..." />
+          </div>
+          <div class="field" style="margin-top:8px">
+            <label for="inpIgAccessToken">Instagram / Page Access Token</label>
+            <input type="password" id="inpIgAccessToken" placeholder="EAAG..." />
+          </div>
+          <div class="field" style="margin-top:8px">
+            <label for="inpIgPublicBase">Public Tunnel Base URL (optional, e.g. https://abc.ngrok-free.app)</label>
+            <input type="url" id="inpIgPublicBase" placeholder="https://..." />
+          </div>
+          <div class="channel-btn-row">
+            <button type="button" class="btn btn-accent btn-sm" id="btnConnectInstagram">Save Instagram Account</button>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btnDisconnectInstagram">Disconnect</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

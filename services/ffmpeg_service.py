@@ -12,8 +12,8 @@ from typing import Optional
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from config import TEMP_DIR, get_ffmpeg_exe, resolve_font_path
-from models import AspectPreset, ClipEditSpec, TextOverlay
+from config import SFX_DIR, TEMP_DIR, get_ffmpeg_exe, resolve_font_path
+from models import AspectPreset, ClipEditSpec, TextOverlay, VideoSegment
 
 ASPECT_DIMENSIONS: dict[AspectPreset, tuple[int, int]] = {
     "9:16": (1080, 1920),
@@ -271,51 +271,239 @@ def _render_rounded_mask_png(w: int, h: int, radius: int, out_png: Path) -> None
     img.save(out_png, "PNG")
 
 
+def ensure_builtin_sfx_pack() -> list[dict]:
+    """Generate a starter pack of crisp WAV sound effects inside workspace_data/assets/sfx/."""
+    sr = 44100
+    specs = [
+        ("sfx_boom", "Vine Boom", "vine_boom.wav", 1.15),
+        ("sfx_pop", "Pop / Bubble", "pop_sfx.wav", 0.22),
+        ("sfx_whoosh", "Whoosh Transition", "whoosh.wav", 0.55),
+        ("sfx_beep", "Censor Beep", "censor_beep.wav", 0.70),
+    ]
+    out: list[dict] = []
+    for asset_id, name, fname, dur in specs:
+        fpath = SFX_DIR / fname
+        if not fpath.exists():
+            n = int(sr * dur)
+            t = np.linspace(0.0, dur, n, endpoint=False)
+            if asset_id == "sfx_boom":
+                freq = 120.0 * np.exp(-4.2 * t) + 38.0
+                phase = 2.0 * np.pi * np.cumsum(freq) / sr
+                sig = np.sin(phase) * np.exp(-2.8 * t) * 0.85
+            elif asset_id == "sfx_pop":
+                freq = 280.0 + 950.0 * (t / max(dur, 0.01))
+                phase = 2.0 * np.pi * np.cumsum(freq) / sr
+                sig = np.sin(phase) * np.exp(-14.0 * t) * 0.75
+            elif asset_id == "sfx_whoosh":
+                rng = np.random.default_rng(42)
+                noise = rng.normal(0.0, 1.0, n)
+                env = np.sin(np.pi * t / dur) ** 2
+                # Simple moving-average lowpass sweep feel
+                kernel = np.ones(18) / 18.0
+                sig = np.convolve(noise, kernel, mode="same") * env * 0.7
+            else:
+                sig = np.sin(2.0 * np.pi * 1000.0 * t) * 0.45
+                fade = min(400, n // 6)
+                sig[:fade] *= np.linspace(0.0, 1.0, fade)
+                sig[-fade:] *= np.linspace(1.0, 0.0, fade)
+
+            pcm = np.clip(sig * 32767.0, -32767.0, 32767.0).astype(np.int16)
+            with wave.open(str(fpath), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+
+        out.append(
+            {
+                "id": asset_id,
+                "kind": "audio",
+                "name": name,
+                "filename": fname,
+                "url": f"/media/assets/sfx/{fname}",
+                "duration": dur,
+                "is_builtin": True,
+            }
+        )
+    return out
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+def _is_image_file(p: Path) -> bool:
+    return p.suffix.lower() in IMAGE_EXTS
+
+
+def _assemble_segments(
+    src_p: Path,
+    segments: list[VideoSegment],
+    orig_meta: dict,
+    asset_paths: dict[str, Path],
+    out_path: Path,
+) -> Path:
+    """
+    Concatenate kept V1 timeline segments (removing cut middle portions)
+    and any inserted video or photo segments seamlessly, normalizing resolution, FPS, and audio.
+    """
+    target_w = max(2, int(orig_meta["width"]) // 2 * 2)
+    target_h = max(2, int(orig_meta["height"]) // 2 * 2)
+    src_dur = max(0.5, float(orig_meta["duration"]))
+    src_has_audio = bool(orig_meta["has_audio"])
+
+    inputs: list[str] = ["-i", str(src_p)]
+    asset_input_map: dict[str, tuple[int, dict, bool]] = {}
+    next_in = 1
+
+    valid: list[tuple[int, float, float, bool, bool]] = []
+    for seg in segments:
+        if seg.asset_id and seg.asset_id in asset_paths and asset_paths[seg.asset_id].exists():
+            ap = asset_paths[seg.asset_id]
+            is_img = _is_image_file(ap)
+            if seg.asset_id not in asset_input_map:
+                if is_img:
+                    # For looped image, pass max duration needed across segments
+                    inputs.extend(["-loop", "1", "-t", "120", "-i", str(ap)])
+                    meta_a = probe_video(ap)
+                    asset_input_map[seg.asset_id] = (next_in, meta_a, True)
+                else:
+                    inputs.extend(["-i", str(ap)])
+                    meta_a = probe_video(ap)
+                    asset_input_map[seg.asset_id] = (next_in, meta_a, False)
+                next_in += 1
+
+            in_idx, meta_a, is_img = asset_input_map[seg.asset_id]
+            max_d = 120.0 if is_img else max(0.5, float(meta_a.get("duration") or 10.0))
+            s = max(0.0, min(max_d - 0.1, float(seg.source_start)))
+            e = max(s + 0.1, min(max_d, float(seg.source_end)))
+            valid.append((in_idx, s, e, False if is_img else bool(meta_a.get("has_audio")), is_img))
+        else:
+            s = max(0.0, min(src_dur - 0.1, float(seg.source_start)))
+            e = max(s + 0.1, min(src_dur, float(seg.source_end)))
+            valid.append((0, s, e, src_has_audio, False))
+
+    if not valid:
+        raise ValueError("At least one video segment is required to render.")
+
+    filter_parts: list[str] = []
+    concat_inputs: list[str] = []
+    for i, (in_idx, s, e, seg_has_audio, is_img) in enumerate(valid):
+        dur = e - s
+        if is_img:
+            filter_parts.append(
+                f"[{in_idx}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,"
+                f"fps=30,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p[v{i}]"
+            )
+        else:
+            filter_parts.append(
+                f"[{in_idx}:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS,"
+                f"fps=30,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p[v{i}]"
+            )
+
+        if seg_has_audio:
+            filter_parts.append(
+                f"[{in_idx}:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS,"
+                f"aresample=44100,aformat=channel_layouts=stereo[a{i}]"
+            )
+        else:
+            filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={dur:.3f}[a{i}]")
+        concat_inputs.append(f"[v{i}][a{i}]")
+
+    filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(valid)}:v=1:a=1[vout][aout]")
+    _run_ffmpeg(
+        [
+            *inputs,
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            str(out_path),
+        ],
+        timeout=300,
+    )
+    return out_path
+
+
 def render_edited_clip(
     source_clip_path: str | Path,
     edit: ClipEditSpec,
     out_path: str | Path,
+    asset_paths: Optional[dict[str, Path]] = None,
 ) -> Path:
     """
     Render the edited clip with exact aspect frame, black/blur/color background,
-    scale/pan/rounded corners, trim range, and timed text overlay PNG layers.
+    scale/pan/rounded corners, multi-segment middle-cut assembly, V2 video overlays,
+    A2 SFX/noise audio mixes, and timed text overlay PNG layers.
     """
     src_p = Path(source_clip_path)
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-
-    meta = probe_video(src_p)
-    src_w = max(2, int(meta["width"]))
-    src_h = max(2, int(meta["height"]))
-    src_dur = max(0.5, float(meta["duration"]))
-    has_audio = bool(meta["has_audio"])
-
-    trim_start = max(0.0, min(src_dur - 0.5, float(edit.trim_start)))
-    trim_end = float(edit.trim_end) if edit.trim_end is not None else src_dur
-    trim_end = max(trim_start + 0.5, min(src_dur, trim_end))
-    render_dur = round(trim_end - trim_start, 3)
-
-    canvas_w, canvas_h = ASPECT_DIMENSIONS.get(edit.aspect_ratio, (1080, 1920))
-
-    # Fit source video inside canvas maintaining aspect ratio, then apply video_scale
-    fit_ratio = min(canvas_w / src_w, canvas_h / src_h) * float(edit.video_scale)
-    fg_w = max(2, int(round(src_w * fit_ratio / 2.0)) * 2)
-    fg_h = max(2, int(round(src_h * fit_ratio / 2.0)) * 2)
-
-    center_x = (canvas_w - fg_w) / 2.0 + float(edit.video_offset_x) * canvas_w
-    center_y = (canvas_h - fg_h) / 2.0 + float(edit.video_offset_y) * canvas_h
-    pos_x = int(round(center_x))
-    pos_y = int(round(center_y))
+    asset_paths = asset_paths or {}
 
     temp_files: list[Path] = []
     try:
+        orig_meta = probe_video(src_p)
+        orig_dur = max(0.5, float(orig_meta["duration"]))
+        orig_has_audio = bool(orig_meta["has_audio"])
+
+        # Step A: If V1 segments are specified (split & middle-cut or inserted B-roll/photos), assemble them first
+        work_src = src_p
+        if edit.segments:
+            assembled = TEMP_DIR / f"assembled_{uuid.uuid4().hex[:10]}.mp4"
+            _assemble_segments(src_p, edit.segments, orig_meta, asset_paths, assembled)
+            temp_files.append(assembled)
+            work_src = assembled
+            meta = probe_video(work_src)
+            src_dur = max(0.5, float(meta["duration"]))
+            trim_start = 0.0
+            trim_end = src_dur
+        else:
+            meta = orig_meta
+            src_dur = orig_dur
+            trim_start = max(0.0, min(src_dur - 0.5, float(edit.trim_start)))
+            trim_end = float(edit.trim_end) if edit.trim_end is not None else src_dur
+            trim_end = max(trim_start + 0.5, min(src_dur, trim_end))
+
+        src_w = max(2, int(meta["width"]))
+        src_h = max(2, int(meta["height"]))
+        has_audio = bool(meta["has_audio"])
+        render_dur = round(trim_end - trim_start, 3)
+
+        canvas_w, canvas_h = ASPECT_DIMENSIONS.get(edit.aspect_ratio, (1080, 1920))
+
+        # Fit source video inside canvas maintaining aspect ratio, then apply video_scale
+        fit_ratio = min(canvas_w / src_w, canvas_h / src_h) * float(edit.video_scale)
+        fg_w = max(2, int(round(src_w * fit_ratio / 2.0)) * 2)
+        fg_h = max(2, int(round(src_h * fit_ratio / 2.0)) * 2)
+
+        center_x = (canvas_w - fg_w) / 2.0 + float(edit.video_offset_x) * canvas_w
+        center_y = (canvas_h - fg_h) / 2.0 + float(edit.video_offset_y) * canvas_h
+        pos_x = int(round(center_x))
+        pos_y = int(round(center_y))
+
         inputs: list[str] = [
             "-ss",
             f"{trim_start:.3f}",
             "-t",
             f"{render_dur:.3f}",
             "-i",
-            str(src_p),
+            str(work_src),
         ]
 
         mask_input_idx: Optional[int] = None
@@ -329,6 +517,33 @@ def render_edited_clip(
             mask_input_idx = next_idx
             next_idx += 1
 
+        # V2 Extra Video / Photo Overlays (cutaway or PiP)
+        v_overlay_entries: list[tuple[int, object, dict, bool]] = []
+        for vov in edit.video_overlays:
+            ap = asset_paths.get(vov.asset_id)
+            if not ap or not ap.exists():
+                continue
+            is_img = _is_image_file(ap)
+            vov_meta = probe_video(ap)
+            if is_img:
+                inputs.extend(["-loop", "1", "-t", f"{max(0.5, float(vov.duration)):.3f}", "-i", str(ap)])
+                vov_meta["has_audio"] = False
+            else:
+                inputs.extend(["-i", str(ap)])
+            v_overlay_entries.append((next_idx, vov, vov_meta, is_img))
+            next_idx += 1
+
+        # A2 Extra Audio / SFX Overlays
+        a_overlay_entries: list[tuple[int, object]] = []
+        for aov in edit.audio_overlays:
+            ap = asset_paths.get(aov.asset_id)
+            if not ap or not ap.exists():
+                continue
+            inputs.extend(["-i", str(ap)])
+            a_overlay_entries.append((next_idx, aov))
+            next_idx += 1
+
+        # Text Overlay PNGs
         overlay_entries: list[tuple[int, float, float]] = []
         for ov in edit.text_overlays:
             if not (ov.text or "").strip():
@@ -370,18 +585,122 @@ def render_edited_clip(
         else:
             filter_parts.append(f"color=c=black:s={canvas_w}x{canvas_h}:d={render_dur:.3f},format=rgba[bg]")
 
-        # Composite foreground onto background
+        # Composite V1 foreground onto background
         filter_parts.append(f"[bg][fg]overlay=x={pos_x}:y={pos_y}:shortest=1[stage0]")
         cur_label = "stage0"
+        stage_num = 1
 
-        for idx_num, (in_idx, ov_s, ov_e) in enumerate(overlay_entries, start=1):
-            next_label = f"stage{idx_num}"
+        # Composite V2 extra video/photo overlays
+        for in_idx, vov, vov_meta, is_img in v_overlay_entries:
+            t_start = max(0.0, float(vov.timeline_start))
+            t_dur = max(0.1, min(render_dur - t_start, float(vov.duration)))
+            if t_dur <= 0.05 or t_start >= render_dur:
+                continue
+            t_end = t_start + t_dur
+            s_start = 0.0 if is_img else max(0.0, float(vov.source_start))
+            s_end = t_dur if is_img else s_start + t_dur
+            vov_label = f"vov_{stage_num}"
+            next_label = f"stage{stage_num}"
+
+            trim_expr = (
+                f"trim=duration={t_dur:.3f},setpts=PTS-STARTPTS+{t_start:.3f}/TB"
+                if is_img
+                else f"trim=start={s_start:.3f}:end={s_end:.3f},setpts=PTS-STARTPTS+{t_start:.3f}/TB"
+            )
+
+            if vov.mode == "pip":
+                pip_w = max(40, int(round(canvas_w * float(vov.pip_scale) / 2.0)) * 2)
+                aspect = max(0.2, float(vov_meta["height"]) / max(1, float(vov_meta["width"])))
+                pip_h = max(40, int(round(pip_w * aspect / 2.0)) * 2)
+                px = int(round(float(vov.pip_x) * canvas_w - pip_w / 2.0))
+                py = int(round(float(vov.pip_y) * canvas_h - pip_h / 2.0))
+                filter_parts.append(
+                    f"[{in_idx}:v]{trim_expr},scale={pip_w}:{pip_h},format=rgba[{vov_label}]"
+                )
+                filter_parts.append(
+                    f"[{cur_label}][{vov_label}]overlay=x={px}:y={py}:enable='between(t,{t_start:.3f},{t_end:.3f})':eof_action=pass[{next_label}]"
+                )
+            else:
+                filter_parts.append(
+                    f"[{in_idx}:v]{trim_expr},"
+                    f"scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=increase,"
+                    f"crop={canvas_w}:{canvas_h},format=rgba[{vov_label}]"
+                )
+                filter_parts.append(
+                    f"[{cur_label}][{vov_label}]overlay=x=0:y=0:enable='between(t,{t_start:.3f},{t_end:.3f})':eof_action=pass[{next_label}]"
+                )
+            cur_label = next_label
+            stage_num += 1
+
+        # Composite Text Overlays on top of V1+V2
+        for in_idx, ov_s, ov_e in overlay_entries:
+            next_label = f"stage{stage_num}"
             filter_parts.append(
                 f"[{cur_label}][{in_idx}:v]overlay=x=0:y=0:enable='between(t,{ov_s:.2f},{ov_e:.2f})':shortest=1[{next_label}]"
             )
             cur_label = next_label
+            stage_num += 1
 
         filter_parts.append(f"[{cur_label}]format=yuv420p[vout]")
+
+        # Audio Track Mixing (A1 main + A2 SFX/noises + optional V2 overlay audio)
+        audio_labels: list[str] = []
+        extra_audio_exists = bool(a_overlay_entries) or any(
+            not vov.mute_audio and bool(vov_meta.get("has_audio")) for _, vov, vov_meta, _ in v_overlay_entries
+        )
+
+        if has_audio and not edit.mute_original:
+            vol = max(0.0, float(edit.main_audio_volume))
+            filter_parts.append(f"[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={vol:.2f}[a_base]")
+            audio_labels.append("[a_base]")
+        elif extra_audio_exists:
+            filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={render_dur:.3f}[a_base]")
+            audio_labels.append("[a_base]")
+
+        a_idx = 0
+        for in_idx, aov in a_overlay_entries:
+            t_start = max(0.0, float(aov.timeline_start))
+            t_dur = max(0.1, min(render_dur - t_start, float(aov.duration)))
+            if t_dur <= 0.05 or t_start >= render_dur:
+                continue
+            s_start = max(0.0, float(aov.source_start))
+            s_end = s_start + t_dur
+            delay_ms = int(round(t_start * 1000.0))
+            alabel = f"a_sfx_{a_idx}"
+            filter_parts.append(
+                f"[{in_idx}:a]atrim=start={s_start:.3f}:end={s_end:.3f},asetpts=PTS-STARTPTS,"
+                f"aresample=44100,aformat=channel_layouts=stereo,volume={float(aov.volume):.2f},"
+                f"adelay={delay_ms}|{delay_ms}[{alabel}]"
+            )
+            audio_labels.append(f"[{alabel}]")
+            a_idx += 1
+
+        for in_idx, vov, vov_meta, _ in v_overlay_entries:
+            if vov.mute_audio or not vov_meta.get("has_audio"):
+                continue
+            t_start = max(0.0, float(vov.timeline_start))
+            t_dur = max(0.1, min(render_dur - t_start, float(vov.duration)))
+            if t_dur <= 0.05 or t_start >= render_dur:
+                continue
+            s_start = max(0.0, float(vov.source_start))
+            s_end = s_start + t_dur
+            delay_ms = int(round(t_start * 1000.0))
+            alabel = f"a_vov_{a_idx}"
+            filter_parts.append(
+                f"[{in_idx}:a]atrim=start={s_start:.3f}:end={s_end:.3f},asetpts=PTS-STARTPTS,"
+                f"aresample=44100,aformat=channel_layouts=stereo,adelay={delay_ms}|{delay_ms}[{alabel}]"
+            )
+            audio_labels.append(f"[{alabel}]")
+            a_idx += 1
+
+        has_final_audio = len(audio_labels) > 0
+        if len(audio_labels) == 1:
+            filter_parts.append(f"{audio_labels[0]}acopy[aout]")
+        elif len(audio_labels) > 1:
+            filter_parts.append(
+                f"{''.join(audio_labels)}amix=inputs={len(audio_labels)}:duration=first:dropout_transition=0:normalize=0[aout]"
+            )
+
         filter_complex = ";".join(filter_parts)
 
         args = [
@@ -391,8 +710,8 @@ def render_edited_clip(
             "-map",
             "[vout]",
         ]
-        if has_audio and not edit.mute_original:
-            args.extend(["-map", "0:a?", "-c:a", "aac", "-b:a", "192k"])
+        if has_final_audio:
+            args.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
         else:
             args.append("-an")
 

@@ -8,16 +8,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import (
+    ASSETS_DIR,
     CLIPS_DIR,
     DATA_DIR,
     EXPORTS_DIR,
     MAX_CLIP_HARD_LIMIT_SEC,
+    SFX_DIR,
     STATIC_DIR,
     UPLOADS_DIR,
 )
@@ -26,17 +28,36 @@ from models import (
     ApproveAndCutRequest,
     ChatMessage,
     ClipEditSpec,
+    InstagramConnectRequest,
+    MediaAsset,
     ProjectRecord,
+    PublishExportRequest,
+    PublishResult,
     RenderedExport,
+    SuggestCaptionRequest,
+    SuggestCaptionResponse,
     TextOverlay,
     TranscriptSegment,
     TwitchSyncRequest,
+    YouTubeOAuthConfigRequest,
 )
 from services.ffmpeg_service import (
     cut_clip,
+    ensure_builtin_sfx_pack,
     extract_audio_rms_bins,
     probe_video,
     render_edited_clip,
+)
+from services.social_publisher import (
+    build_youtube_auth_url,
+    complete_youtube_oauth,
+    disconnect_channel,
+    get_social_status,
+    save_instagram_connection,
+    save_youtube_oauth_client,
+    suggest_publish_metadata,
+    upload_to_instagram,
+    upload_to_youtube,
 )
 from services.highlight_engine import detect_highlights
 from services.media_intake import (
@@ -77,6 +98,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.mount("/media/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 app.mount("/media/clips", StaticFiles(directory=str(CLIPS_DIR)), name="clips")
 app.mount("/media/exports", StaticFiles(directory=str(EXPORTS_DIR)), name="exports")
+app.mount("/media/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
 
 
 def _cache_path(project_id: str) -> Path:
@@ -564,7 +586,13 @@ def api_export_edited_clip(project_id: str, clip_id: str, edit: ClipEditSpec):
     out_name = f"{project.id}_{clip_id}_{export_id}.mp4"
     out_path = EXPORTS_DIR / out_name
 
-    render_edited_clip(src_clip, edit, out_path)
+    asset_paths: dict[str, Path] = {}
+    for sfx in ensure_builtin_sfx_pack():
+        asset_paths[sfx["id"]] = SFX_DIR / sfx["filename"]
+    for asset in project.assets:
+        asset_paths[asset.id] = ASSETS_DIR / project.id / asset.filename
+
+    render_edited_clip(src_clip, edit, out_path, asset_paths=asset_paths)
     meta = probe_video(out_path)
 
     exported = RenderedExport(
@@ -580,6 +608,154 @@ def api_export_edited_clip(project_id: str, clip_id: str, edit: ClipEditSpec):
     project.exports.insert(0, exported)
     save_project(project)
     return exported
+
+
+@app.get("/api/sfx")
+def api_list_builtin_sfx():
+    return ensure_builtin_sfx_pack()
+
+
+@app.post("/api/projects/{project_id}/assets", response_model=MediaAsset)
+async def api_upload_project_asset(
+    project_id: str,
+    file: UploadFile = File(...),
+    kind: Optional[str] = Form(None),
+):
+    project = load_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    orig_name = file.filename or "asset"
+    ext = Path(orig_name).suffix.lower() or ".bin"
+    if kind in ("audio", "video", "image"):
+        inferred_kind = kind
+    elif ext in (".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac"):
+        inferred_kind = "audio"
+    elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        inferred_kind = "image"
+    else:
+        inferred_kind = "video"
+
+    asset_id = f"ast_{uuid.uuid4().hex[:8]}"
+    dest_dir = ASSETS_DIR / project.id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = f"{asset_id}{ext}"
+    dest_path = dest_dir / safe_name
+
+    with dest_path.open("wb") as out_f:
+        shutil.copyfileobj(file.file, out_f)
+
+    if inferred_kind == "image":
+        dur = 3.0
+    else:
+        meta = probe_video(dest_path)
+        dur = max(0.2, float(meta.get("duration") or 2.0))
+
+    asset = MediaAsset(
+        id=asset_id,
+        kind=inferred_kind,  # type: ignore[arg-type]
+        name=Path(orig_name).stem[:40],
+        filename=safe_name,
+        url=f"/media/assets/{project.id}/{safe_name}",
+        duration=round(dur, 2),
+        is_builtin=False,
+    )
+    project.assets.append(asset)
+    save_project(project)
+    return asset
+
+
+@app.get("/api/social/status")
+def api_social_status():
+    return get_social_status()
+
+
+@app.post("/api/social/youtube/config")
+def api_youtube_config(req: YouTubeOAuthConfigRequest):
+    save_youtube_oauth_client(req.client_id, req.client_secret)
+    return get_social_status()
+
+
+@app.get("/api/social/youtube/auth-url")
+def api_youtube_auth_url(request: Request):
+    redirect_uri = str(request.url_for("api_youtube_callback"))
+    try:
+        return {"auth_url": build_youtube_auth_url(redirect_uri), "redirect_uri": redirect_uri}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/social/youtube/callback", name="api_youtube_callback")
+def api_youtube_callback(request: Request, code: Optional[str] = None, state: str = "", error: Optional[str] = None):
+    if error:
+        return HTMLResponse(f"<h3>YouTube connection cancelled: {error}</h3><script>window.close();</script>")
+    if not code:
+        raise HTTPException(status_code=400, detail="Missing authorization code.")
+    redirect_uri = str(request.url_for("api_youtube_callback"))
+    try:
+        yt_info = complete_youtube_oauth(code, state, redirect_uri)
+        ch = yt_info.get("channel_title") or "YouTube Channel"
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;background:#0a0c10;color:#fff;padding:30px'>"
+            f"<h2>Connected to {ch}!</h2><p>You can close this tab and return to ClipCutter Pro Studio.</p>"
+            "<script>if(window.opener){window.opener.postMessage({type:'social_connected',platform:'youtube'},'*');}setTimeout(()=>window.close(),1200);</script>"
+            "</body></html>"
+        )
+    except Exception as exc:
+        return HTMLResponse(f"<h3>YouTube OAuth Error</h3><pre>{exc}</pre>", status_code=400)
+
+
+@app.post("/api/social/instagram/connect")
+def api_instagram_connect(req: InstagramConnectRequest):
+    save_instagram_connection(req.ig_user_id, req.access_token, req.username, req.public_base_url)
+    return get_social_status()
+
+
+@app.post("/api/social/{platform}/disconnect")
+def api_social_disconnect(platform: str):
+    if platform not in ("youtube", "instagram"):
+        raise HTTPException(status_code=400, detail="Unsupported platform")
+    return disconnect_channel(platform)
+
+
+@app.post("/api/projects/{project_id}/suggest-caption", response_model=SuggestCaptionResponse)
+def api_suggest_caption(project_id: str, req: SuggestCaptionRequest):
+    project = load_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    hl = next((h for h in project.highlights if h.id == req.clip_id), None)
+    return suggest_publish_metadata(project, hl, req.platform, req.gemini_api_key)
+
+
+@app.post("/api/projects/{project_id}/exports/{export_id}/publish", response_model=PublishResult)
+def api_publish_export(project_id: str, export_id: str, req: PublishExportRequest):
+    project = load_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    exp = next((e for e in project.exports if e.id == export_id), None)
+    if not exp:
+        raise HTTPException(status_code=404, detail="Exported video not found")
+
+    exp_path = EXPORTS_DIR / exp.filename
+    if not exp_path.exists():
+        raise HTTPException(status_code=404, detail="Exported MP4 file missing on disk")
+
+    if req.platform == "youtube":
+        try:
+            return upload_to_youtube(
+                exp_path,
+                req.title,
+                req.description,
+                req.tags,
+                req.privacy_status,
+                req.made_for_kids,
+                req.contains_synthetic_media,
+            )
+        except Exception as exc:
+            return PublishResult(platform="youtube", ok=False, message=str(exc))
+
+    caption = f"{req.title}\n\n{req.description}".strip() if req.title else req.description
+    return upload_to_instagram(exp.filename, caption, req.public_video_url)
 
 
 def _find_free_port(start_port: int = 8765, end_port: int = 8799) -> int:

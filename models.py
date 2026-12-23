@@ -90,6 +90,47 @@ class TextOverlay(BaseModel):
     align: Literal["left", "center", "right"] = "center"
 
 
+class MediaAsset(BaseModel):
+    id: str
+    kind: Literal["audio", "video", "image"]
+    name: str
+    filename: str
+    url: str
+    duration: float = 0.0
+    is_builtin: bool = False
+
+
+class VideoSegment(BaseModel):
+    id: str
+    source_start: float = Field(..., ge=0.0)
+    source_end: float = Field(..., gt=0.0)
+    asset_id: Optional[str] = None  # None = main cut clip; set = inserted video/image between clips
+
+
+class VideoOverlayClip(BaseModel):
+    id: str
+    asset_id: str
+    name: str = "Extra Video"
+    timeline_start: float = Field(0.0, ge=0.0)
+    source_start: float = Field(0.0, ge=0.0)
+    duration: float = Field(3.0, gt=0.1)
+    mode: Literal["cutaway", "pip"] = "cutaway"
+    pip_scale: float = Field(0.4, ge=0.15, le=0.95)
+    pip_x: float = Field(0.74, ge=0.05, le=0.95)
+    pip_y: float = Field(0.22, ge=0.05, le=0.95)
+    mute_audio: bool = False
+
+
+class AudioOverlayClip(BaseModel):
+    id: str
+    asset_id: str
+    name: str = "SFX"
+    timeline_start: float = Field(0.0, ge=0.0)
+    source_start: float = Field(0.0, ge=0.0)
+    duration: float = Field(2.0, gt=0.1)
+    volume: float = Field(1.0, ge=0.0, le=3.0)
+
+
 class ClipEditSpec(BaseModel):
     aspect_ratio: AspectPreset = "9:16"
     background_mode: BackgroundMode = "blur"
@@ -103,7 +144,11 @@ class ClipEditSpec(BaseModel):
     trim_start: float = Field(0.0, ge=0.0)
     trim_end: Optional[float] = None
     mute_original: bool = False
+    main_audio_volume: float = Field(1.0, ge=0.0, le=2.5)
     text_overlays: list[TextOverlay] = Field(default_factory=list)
+    segments: list[VideoSegment] = Field(default_factory=list)
+    video_overlays: list[VideoOverlayClip] = Field(default_factory=list)
+    audio_overlays: list[AudioOverlayClip] = Field(default_factory=list)
 
 
 class RenderedExport(BaseModel):
@@ -141,6 +186,7 @@ class ProjectRecord(BaseModel):
     timeline: list[TimelineBin] = Field(default_factory=list)
     highlights: list[HighlightCandidate] = Field(default_factory=list)
     transcript: list[TranscriptSegment] = Field(default_factory=list)
+    assets: list[MediaAsset] = Field(default_factory=list)
     edits: dict[str, ClipEditSpec] = Field(default_factory=dict)
     exports: list[RenderedExport] = Field(default_factory=list)
     created_at: str = ""
@@ -165,3 +211,46 @@ class ApproveAndCutRequest(BaseModel):
 class TwitchSyncRequest(BaseModel):
     twitch_url: Optional[str] = None
     offset_sec: float = 0.0
+
+
+class SuggestCaptionRequest(BaseModel):
+    clip_id: str
+    platform: Literal["youtube", "instagram"] = "youtube"
+    gemini_api_key: Optional[str] = None
+
+
+class SuggestCaptionResponse(BaseModel):
+    title: str
+    description: str
+    tags: list[str] = Field(default_factory=list)
+
+
+class YouTubeOAuthConfigRequest(BaseModel):
+    client_id: str
+    client_secret: str
+
+
+class InstagramConnectRequest(BaseModel):
+    ig_user_id: str
+    access_token: str
+    username: Optional[str] = None
+    public_base_url: Optional[str] = None
+
+
+class PublishExportRequest(BaseModel):
+    platform: Literal["youtube", "instagram"]
+    title: str = ""
+    description: str = ""
+    tags: list[str] = Field(default_factory=list)
+    privacy_status: Literal["public", "unlisted", "private"] = "private"
+    made_for_kids: bool = False
+    contains_synthetic_media: bool = False
+    public_video_url: Optional[str] = None
+
+
+class PublishResult(BaseModel):
+    platform: Literal["youtube", "instagram"]
+    ok: bool
+    post_id: Optional[str] = None
+    post_url: Optional[str] = None
+    message: str

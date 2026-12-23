@@ -19,6 +19,10 @@ const state = {
   uploadFile: null,
   pollTimer: null,
   geminiKey: localStorage.getItem("clipcutter_gemini_key") || "",
+  builtinSfx: [],
+  socialStatus: null,
+  publishingExport: null,
+  publishPlatform: "youtube",
 };
 
 const editor = new ClipStudioEditor({
@@ -26,8 +30,10 @@ const editor = new ClipStudioEditor({
   onExportComplete: (exp) => {
     if (!state.project) return;
     state.project.exports = [exp, ...(state.project.exports || [])];
+    updateNavAvailability();
     renderEditorRails();
-    showToast(`Export ready! Click Download in Exported MP4s.`);
+    showToast(`Export ready! Opening Step 4: Publish...`);
+    openPublishStep(exp);
   },
 });
 
@@ -61,8 +67,11 @@ function switchView(viewName) {
 function updateNavAvailability() {
   const hasProject = !!state.project && state.project.status === "ready";
   const clippedList = hasProject ? (state.project.highlights || []).filter((h) => h.clipped) : [];
+  const hasExports = hasProject && (state.project.exports || []).length > 0;
   document.getElementById("navPreviewBtn").disabled = !hasProject;
   document.getElementById("navEditorBtn").disabled = !hasProject;
+  const pubNav = document.getElementById("navPublishBtn");
+  if (pubNav) pubNav.disabled = !hasExports;
 
   const nextBtn = document.getElementById("btnNextToEditor");
   if (nextBtn) {
@@ -509,9 +518,72 @@ function openClipInEditor(clipId) {
   if (!state.project) return;
   const clip = (state.project.highlights || []).find((h) => h.id === clipId && h.clipped);
   if (!clip) return;
+  ensureSfxAndAssetsSynced();
   renderEditorRails(clip.id);
   editor.loadClip(state.project, clip);
   switchView("editor");
+}
+
+async function ensureSfxAndAssetsSynced() {
+  if (!state.builtinSfx.length) {
+    try {
+      state.builtinSfx = await api.listBuiltinSfx();
+    } catch (_) {}
+  }
+  const allAssets = [...state.builtinSfx, ...(state.project?.assets || [])];
+  editor.setAssets(allAssets);
+  renderMediaBin();
+}
+
+function renderMediaBin() {
+  const sfxBox = document.getElementById("builtinSfxList");
+  const userBox = document.getElementById("userAssetsList");
+  if (!sfxBox || !userBox) return;
+
+  const renderAssetCard = (asset) => {
+    const card = document.createElement("div");
+    card.className = "asset-card";
+    const icon = asset.kind === "audio" ? "🔊" : asset.kind === "image" ? "🖼️" : "🎬";
+    card.innerHTML = `
+      <div><strong>${icon} ${escapeHtml(asset.name)}</strong> <span class="muted-hint">${asset.duration.toFixed(1)}s</span></div>
+      <div class="asset-card-actions">
+        ${
+          asset.kind === "audio"
+            ? `<button type="button" class="chip-btn btn-prev-aud">▶ Play</button>
+               <button type="button" class="chip-btn btn-add-sfx">+ Add to Track A2</button>`
+            : `<button type="button" class="chip-btn btn-ins-between">+ Insert Between</button>
+               <button type="button" class="chip-btn btn-add-cut">+ Cutaway V2</button>
+               <button type="button" class="chip-btn btn-add-pip">+ PiP V2</button>`
+        }
+      </div>
+    `;
+    if (asset.kind === "audio") {
+      card.querySelector(".btn-prev-aud").onclick = () => {
+        new Audio(asset.url).play().catch(() => {});
+      };
+      card.querySelector(".btn-add-sfx").onclick = () => editor.addAssetToTimeline(asset);
+    } else {
+      card.querySelector(".btn-ins-between").onclick = () => editor.insertAssetBetweenClips(asset);
+      card.querySelector(".btn-add-cut").onclick = () => editor.addAssetToTimeline(asset, { mode: "cutaway" });
+      card.querySelector(".btn-add-pip").onclick = () => editor.addAssetToTimeline(asset, { mode: "pip" });
+    }
+    return card;
+  };
+
+  sfxBox.innerHTML = "";
+  for (const sfx of state.builtinSfx) {
+    sfxBox.appendChild(renderAssetCard(sfx));
+  }
+
+  userBox.innerHTML = "";
+  const userAssets = state.project?.assets || [];
+  if (!userAssets.length) {
+    userBox.innerHTML = `<div class="muted-hint" style="margin-left:0">No custom files imported yet.</div>`;
+  } else {
+    for (const ast of userAssets) {
+      userBox.appendChild(renderAssetCard(ast));
+    }
+  }
 }
 
 function renderEditorRails(activeClipId = editor.clip?.id) {
@@ -539,8 +611,12 @@ function renderEditorRails(activeClipId = editor.clip?.id) {
     row.innerHTML = `
       <div><strong>${exp.aspect_ratio} • ${exp.background_mode}</strong></div>
       <div class="rail-item-sub">${Math.round(exp.duration)}s MP4</div>
-      <a class="btn btn-primary btn-sm" href="${exp.url}" download="${exp.filename}">⬇ Download MP4</a>
+      <div class="export-btn-row">
+        <a class="btn btn-primary btn-sm" href="${exp.url}" download="${exp.filename}">⬇ Download</a>
+        <button type="button" class="btn btn-accent btn-sm btn-pub-exp">🚀 Publish</button>
+      </div>
     `;
+    row.querySelector(".btn-pub-exp").onclick = () => openPublishStep(exp);
     exportsList.appendChild(row);
   }
 }
@@ -615,6 +691,11 @@ document.querySelectorAll("#stepperNav .step-pill").forEach((pill) => {
       goToEditorOrCutApproved();
       return;
     }
+    if (pill.dataset.view === "publish") {
+      const exps = state.project?.exports || [];
+      if (exps.length) openPublishStep(exps[0]);
+      return;
+    }
     switchView(pill.dataset.view);
   };
 });
@@ -680,4 +761,303 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+// Left Rail Tabs & Pro Media Asset Upload
+function switchRailTab(tabName) {
+  document.querySelectorAll(".rail-tab").forEach((t) => {
+    t.classList.toggle("active", t.dataset.railTab === tabName);
+  });
+  document.querySelectorAll(".rail-pane").forEach((p) => {
+    p.classList.toggle("active", p.id === `rail-pane-${tabName}`);
+  });
+}
+
+document.querySelectorAll(".rail-tab").forEach((tab) => {
+  tab.onclick = () => switchRailTab(tab.dataset.railTab);
+});
+
+const btnProOpenMedia = document.getElementById("btnProOpenMediaBin");
+if (btnProOpenMedia) {
+  btnProOpenMedia.onclick = () => {
+    switchRailTab("media");
+    ensureSfxAndAssetsSynced();
+  };
+}
+
+const inpAssetUpload = document.getElementById("inpAssetUpload");
+document.getElementById("btnUploadAsset").onclick = () => inpAssetUpload.click();
+inpAssetUpload.onchange = async () => {
+  const f = inpAssetUpload.files?.[0];
+  if (!f || !state.project) return;
+  try {
+    showToast(`Importing ${f.name}...`);
+    const asset = await api.uploadProjectAsset(state.project.id, f);
+    state.project.assets = [...(state.project.assets || []), asset];
+    await ensureSfxAndAssetsSynced();
+    if (asset.kind === "audio") {
+      editor.addAssetToTimeline(asset);
+    } else {
+      editor.insertAssetBetweenClips(asset);
+    }
+  } catch (err) {
+    showToast(`Import failed: ${err.message}`);
+  } finally {
+    inpAssetUpload.value = "";
+  }
+};
+
+// Social Channel Connections & Publishing
+async function refreshSocialStatus() {
+  try {
+    state.socialStatus = await api.getSocialStatus();
+  } catch (_) {
+    state.socialStatus = null;
+  }
+  const st = state.socialStatus || {};
+  const yt = st.youtube || {};
+  const ig = st.instagram || {};
+
+  const ytBadge = document.getElementById("ytConnStatus");
+  const igBadge = document.getElementById("igConnStatus");
+  if (ytBadge) {
+    ytBadge.textContent = yt.connected ? `Connected: ${yt.channel_title || "YouTube"}` : "Not connected";
+    ytBadge.classList.toggle("connected", !!yt.connected);
+    document.getElementById("btnDisconnectYouTube").classList.toggle("hidden", !yt.connected);
+  }
+  if (igBadge) {
+    igBadge.textContent = ig.connected ? `Connected: @${ig.username || ig.ig_user_id}` : "Not connected";
+    igBadge.classList.toggle("connected", !!ig.connected);
+    document.getElementById("btnDisconnectInstagram").classList.toggle("hidden", !ig.connected);
+  }
+  const redirHint = document.getElementById("ytRedirectHint");
+  if (redirHint) {
+    redirHint.textContent = `${window.location.origin}/api/social/youtube/callback`;
+  }
+  updatePublishConnBanner();
+}
+
+function updatePublishConnBanner() {
+  const banner = document.getElementById("pubConnBanner");
+  if (!banner) return;
+  const st = state.socialStatus || {};
+  if (state.publishPlatform === "youtube") {
+    const yt = st.youtube || {};
+    banner.innerHTML = yt.connected
+      ? `✅ Connected YouTube Channel: <strong>${escapeHtml(yt.channel_title || "YouTube")}</strong>`
+      : `⚠️ No YouTube channel connected yet. Click <strong>Connect Channels</strong> to authorize your YouTube account.`;
+  } else {
+    const ig = st.instagram || {};
+    banner.innerHTML = ig.connected
+      ? `✅ Connected Instagram Account: <strong>@${escapeHtml(ig.username || ig.ig_user_id)}</strong>`
+      : `⚠️ No Instagram account connected yet. Click <strong>Connect Channels</strong> to add your Instagram Graph credentials.`;
+  }
+}
+
+document.getElementById("btnChannelsModal").onclick = async () => {
+  await refreshSocialStatus();
+  document.getElementById("channelsModal").classList.remove("hidden");
+};
+
+document.getElementById("btnOpenChannelsFromPub").onclick = async () => {
+  await refreshSocialStatus();
+  document.getElementById("channelsModal").classList.remove("hidden");
+};
+
+document.getElementById("btnConnectYouTube").onclick = async () => {
+  const cid = document.getElementById("inpYtClientId").value.trim();
+  const csec = document.getElementById("inpYtClientSecret").value.trim();
+  try {
+    if (cid && csec) {
+      await api.saveYouTubeConfig(cid, csec);
+    }
+    const { auth_url } = await api.getYouTubeAuthUrl();
+    window.open(auth_url, "yt_oauth", "width=540,height=680");
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+document.getElementById("btnDisconnectYouTube").onclick = async () => {
+  await api.disconnectChannel("youtube");
+  await refreshSocialStatus();
+  showToast("YouTube channel disconnected.");
+};
+
+document.getElementById("btnConnectInstagram").onclick = async () => {
+  const igId = document.getElementById("inpIgUserId").value.trim();
+  const tok = document.getElementById("inpIgAccessToken").value.trim();
+  const baseUrl = document.getElementById("inpIgPublicBase").value.trim();
+  if (!igId || !tok) {
+    showToast("Enter your Instagram User ID and Access Token.");
+    return;
+  }
+  await api.connectInstagram({
+    ig_user_id: igId,
+    access_token: tok,
+    public_base_url: baseUrl || null,
+  });
+  await refreshSocialStatus();
+  showToast("Instagram account connected!");
+};
+
+document.getElementById("btnDisconnectInstagram").onclick = async () => {
+  await api.disconnectChannel("instagram");
+  await refreshSocialStatus();
+  showToast("Instagram account disconnected.");
+};
+
+window.addEventListener("message", (ev) => {
+  if (ev.data?.type === "social_connected") {
+    refreshSocialStatus();
+    showToast("YouTube channel connected successfully!");
+  }
+});
+
+async function openPublishStep(exp) {
+  if (!state.project) return;
+  const exportsList = state.project.exports || [];
+  if (!exportsList.length) {
+    showToast("Export a clip first to reach Step 4: Publish.");
+    return;
+  }
+  const target = exp || exportsList[0];
+  state.publishingExport = target;
+
+  const sel = document.getElementById("selPublishExport");
+  sel.innerHTML = exportsList
+    .map((e, i) => `<option value="${e.id}" ${e.id === target.id ? "selected" : ""}>Export #${i + 1} (${e.aspect_ratio} • ${e.background_mode} • ${Math.round(e.duration)}s)</option>`)
+    .join("");
+
+  _loadExportIntoStep4Preview(target);
+  document.getElementById("pubResultBox").classList.add("hidden");
+  await refreshSocialStatus();
+  setPublishPlatform(state.publishPlatform || "youtube");
+  switchView("publish");
+  await runSuggestCaption();
+}
+
+function _loadExportIntoStep4Preview(exp) {
+  if (!exp) return;
+  state.publishingExport = exp;
+  const vid = document.getElementById("publishPreviewVideo");
+  if (vid) {
+    vid.src = exp.url;
+    vid.load();
+  }
+  const dl = document.getElementById("btnDownloadFinalExport");
+  if (dl) {
+    dl.href = exp.url;
+    dl.setAttribute("download", exp.filename);
+  }
+  const meta = document.getElementById("publishExportMeta");
+  if (meta) {
+    meta.textContent = `${exp.aspect_ratio} • ${exp.background_mode} • ${Math.round(exp.duration)}s MP4`;
+  }
+}
+
+document.getElementById("selPublishExport").onchange = async (e) => {
+  const exp = (state.project?.exports || []).find((x) => x.id === e.target.value);
+  if (exp) {
+    _loadExportIntoStep4Preview(exp);
+    await runSuggestCaption();
+  }
+};
+
+document.getElementById("btnBackToEditor").onclick = () => {
+  const vid = document.getElementById("publishPreviewVideo");
+  if (vid) vid.pause();
+  switchView("editor");
+};
+
+function setPublishPlatform(plat) {
+  state.publishPlatform = plat;
+  document.querySelectorAll("[data-pub-platform]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.pubPlatform === plat);
+  });
+  document.getElementById("pubPrivacyField").classList.toggle("hidden", plat !== "youtube");
+  document.getElementById("pubIgUrlField").classList.toggle("hidden", plat !== "instagram");
+  const compRow = document.getElementById("pubComplianceRow");
+  if (compRow) compRow.classList.toggle("hidden", plat !== "youtube");
+  const upBtn = document.getElementById("btnUploadSocialNow");
+  if (upBtn) {
+    upBtn.textContent = plat === "youtube" ? "🚀 Upload to YouTube Channel" : "📸 Upload to Instagram Page";
+  }
+  updatePublishConnBanner();
+}
+
+document.querySelectorAll("[data-pub-platform]").forEach((b) => {
+  b.onclick = async () => {
+    setPublishPlatform(b.dataset.pubPlatform);
+    await runSuggestCaption();
+  };
+});
+
+async function runSuggestCaption() {
+  if (!state.project || !state.publishingExport) return;
+  const btn = document.getElementById("btnSuggestCaption");
+  btn.disabled = true;
+  btn.textContent = "✨ Generating...";
+  try {
+    const sug = await api.suggestCaption(
+      state.project.id,
+      state.publishingExport.clip_id,
+      state.publishPlatform,
+      state.geminiKey || null
+    );
+    document.getElementById("inpPubTitle").value = sug.title || "";
+    document.getElementById("txtPubDescription").value = sug.description || "";
+    document.getElementById("inpPubTags").value = (sug.tags || []).join(", ");
+  } catch (err) {
+    showToast(`Suggestion failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✨ Re-Suggest Caption & Description";
+  }
+}
+
+document.getElementById("btnSuggestCaption").onclick = runSuggestCaption;
+
+document.getElementById("btnUploadSocialNow").onclick = async () => {
+  if (!state.project || !state.publishingExport) return;
+  const btn = document.getElementById("btnUploadSocialNow");
+  const resBox = document.getElementById("pubResultBox");
+  btn.disabled = true;
+  btn.textContent = "Uploading...";
+  resBox.classList.add("hidden");
+  try {
+    const tags = document
+      .getElementById("inpPubTags")
+      .value.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const res = await api.publishExport(state.project.id, state.publishingExport.id, {
+      platform: state.publishPlatform,
+      title: document.getElementById("inpPubTitle").value.trim(),
+      description: document.getElementById("txtPubDescription").value.trim(),
+      tags,
+      privacy_status: document.getElementById("selPubPrivacy").value,
+      made_for_kids: !!document.getElementById("chkPubMadeForKids")?.checked,
+      contains_synthetic_media: !!document.getElementById("chkPubSyntheticMedia")?.checked,
+      public_video_url: document.getElementById("inpPubIgVideoUrl").value.trim() || null,
+    });
+
+    resBox.classList.remove("hidden");
+    resBox.classList.toggle("error", !res.ok);
+    resBox.innerHTML = res.ok
+      ? `✅ ${escapeHtml(res.message)} ${res.post_url ? `<a href="${res.post_url}" target="_blank" style="color:#fff;text-decoration:underline">View Post ↗</a>` : ""}`
+      : `❌ ${escapeHtml(res.message)}`;
+  } catch (err) {
+    resBox.classList.remove("hidden");
+    resBox.classList.add("error");
+    resBox.textContent = `❌ ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent =
+      state.publishPlatform === "youtube"
+        ? "🚀 Upload to YouTube Channel"
+        : "📸 Upload to Instagram Page";
+  }
+};
+
 updateNavAvailability();
+refreshSocialStatus();

@@ -97,6 +97,85 @@ export const api = {
     }
     return r.json();
   },
+
+  async listBuiltinSfx() {
+    const r = await fetch("/api/sfx");
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+
+  async uploadProjectAsset(projectId, file, kind = null) {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (kind) fd.append("kind", kind);
+    const r = await fetch(`/api/projects/${projectId}/assets`, { method: "POST", body: fd });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+
+  async getSocialStatus() {
+    const r = await fetch("/api/social/status");
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+
+  async saveYouTubeConfig(clientId, clientSecret) {
+    const r = await fetch("/api/social/youtube/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+
+  async getYouTubeAuthUrl() {
+    const r = await fetch("/api/social/youtube/auth-url");
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({ detail: r.statusText }));
+      throw new Error(err.detail || "Failed to generate YouTube OAuth URL");
+    }
+    return r.json();
+  },
+
+  async connectInstagram(payload) {
+    const r = await fetch("/api/social/instagram/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+
+  async disconnectChannel(platform) {
+    const r = await fetch(`/api/social/${platform}/disconnect`, { method: "POST" });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+
+  async suggestCaption(projectId, clipId, platform = "youtube", geminiApiKey = null) {
+    const r = await fetch(`/api/projects/${projectId}/suggest-caption`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clip_id: clipId, platform, gemini_api_key: geminiApiKey }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+
+  async publishExport(projectId, exportId, payload) {
+    const r = await fetch(`/api/projects/${projectId}/exports/${exportId}/publish`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({ detail: r.statusText }));
+      throw new Error(err.detail || "Publish failed");
+    }
+    return r.json();
+  },
 };
 
 export function fmtTime(sec) {
